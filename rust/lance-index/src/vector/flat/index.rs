@@ -483,6 +483,24 @@ impl IvfSubIndex for FlatIndex {
                     .mask()
                     .selected_offsets_into(row_ids, &mut scratch.u32);
                 let selected = std::mem::take(&mut scratch.u32);
+                if selected.len() == storage.len() {
+                    // The mask passes every row of the partition (offsets are unique and
+                    // in range): score it on the fused path, as with no prefilter.
+                    scratch.u32 = selected;
+                    dist_calc.accumulate_topk_with_scratch(
+                        k,
+                        params.lower_bound,
+                        params.upper_bound,
+                        |id| storage.row_id(id),
+                        res,
+                        &mut scratch.distances,
+                        &mut scratch.u16,
+                        &mut scratch.u8,
+                        &mut scratch.u32,
+                    );
+                    drop(distance_timer);
+                    return Ok(());
+                }
                 dist_calc.accumulate_filtered_topk_with_scratch(
                     k,
                     params.lower_bound,
