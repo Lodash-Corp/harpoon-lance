@@ -159,6 +159,19 @@ impl RowAddrMask {
                         }
                     }
                 }
+                Some(RowAddrSelection::Partial(bitmap))
+                    if bitmap.min() == Some(0)
+                        && bitmap.max().is_some_and(|max| bitmap.len() == u64::from(max) + 1) =>
+                {
+                    // A dense prefix 0..n (a fragment with no deletion, as a restricted
+                    // deletion mask holds it): a bound check, not a set intersection.
+                    let n = bitmap.len();
+                    for (offset, &row) in run.iter().enumerate() {
+                        if (u64::from(row) < n) == allow {
+                            emit(start + offset);
+                        }
+                    }
+                }
                 Some(RowAddrSelection::Partial(bitmap)) => {
                     if ascending && run.len() >= BULK_RUN_MIN {
                         let run_set = RoaringBitmap::from_sorted_iter(run.iter().copied())
@@ -1518,6 +1531,39 @@ mod tests {
     /// `selected_indices` intersects ascending runs of at least 64 rows in
     /// bulk and probes shorter, unsorted or duplicated runs row by row; every
     /// path must agree with `selected`, for allow and block lists alike.
+    /// A fragment held as a dense prefix `0..n` (no deletion) is checked by its
+    /// bound; it must agree with `selected` for allow and block lists, sorted or
+    /// not, inside and past the bound, beside a fragment that is not dense.
+    #[test]
+    fn test_selected_indices_dense_prefix_matches_per_row() {
+        let mut tree = RowAddrTreeMap::new();
+        for row in 0..17_000u64 {
+            tree.insert(1 << 32 | row);
+        }
+        for row in (1..400u64).step_by(3) {
+            tree.insert(4 << 32 | row);
+        }
+        tree.insert(5 << 32);
+        let mut ids: Vec<u64> = (0..20_000).step_by(7).map(|r| 1_u64 << 32 | r).collect();
+        ids.extend((0..300).rev().map(|r| 1_u64 << 32 | (16_900 + r)));
+        ids.extend((0..500).map(|r| 4_u64 << 32 | r));
+        ids.extend((0..3).map(|r| 5_u64 << 32 | r));
+        ids.extend([u64::from(u32::MAX), 1 << 32 | u64::from(u32::MAX)]);
+        for mask in [
+            RowAddrMask::from_allowed(tree.clone()),
+            RowAddrMask::from_block(tree.clone()),
+        ] {
+            let expected: Vec<u64> = ids
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| mask.selected(**id))
+                .map(|(idx, _)| idx as u64)
+                .collect();
+            assert!(!expected.is_empty() && expected.len() < ids.len());
+            assert_eq!(mask.selected_indices(ids.iter()), expected);
+        }
+    }
+
     #[test]
     fn test_selected_indices_bulk_matches_per_row() {
         let mut tree = RowAddrTreeMap::new();
