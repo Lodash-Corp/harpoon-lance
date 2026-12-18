@@ -818,6 +818,12 @@ impl WalFlusher {
         source: &WalFlushSource,
         end_batch_position: usize,
     ) -> Result<WalFlushResult> {
+        // A poisoned writer never appends again. Its unacknowledged batches stay
+        // in memory, and the put that waited on them already failed. A later
+        // trigger, such as the background ticker that outlives a dropped writer,
+        // must not make them durable once the store is back: the next owner
+        // would replay rows whose put returned an error.
+        self.check_poisoned()?;
         let result = match source {
             WalFlushSource::BatchStore { batch_store } => {
                 self.flush_from_batch_store(batch_store, end_batch_position)
@@ -2865,6 +2871,66 @@ mod tests {
             indexes.visible_count(),
             0,
             "a row whose WAL append failed must never become readable"
+        );
+    }
+
+    /// A poisoned flusher never appends again, even once the store is back: the
+    /// put that waited on the batch already failed, so the next owner must not
+    /// replay it. The background ticker keeps sending flushes after the poison.
+    #[tokio::test]
+    async fn test_poisoned_flusher_does_not_append_after_the_store_recovers() {
+        let (store, base, controls) = failing_memory_store().await;
+        let shard_id = Uuid::new_v4();
+        controls.fail_wal_puts(usize::MAX);
+        let manifest_store = Arc::new(ShardManifestStore::new(
+            store.clone(),
+            &base,
+            "",
+            shard_id,
+            2,
+        ));
+        let (epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+        let appender = Arc::new(WalAppender::with_claimed_epoch(
+            store.clone(),
+            base.clone(),
+            "",
+            shard_id,
+            manifest_store,
+            epoch,
+            0,
+            WalRetryConfig {
+                max_retries: 1,
+                base_delay: Duration::from_millis(1),
+            },
+        ));
+        let flusher = WalFlusher::with_cursors(appender, Arc::new(WriterCursors::new(true)));
+
+        let schema = create_test_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(10));
+        batch_store.append(create_test_batch(&schema, 1)).unwrap();
+        let err = flusher
+            .flush(&batch_store_source(&batch_store), batch_store.len())
+            .await
+            .expect_err("the WAL PUT is failing, so the append must fail");
+        assert_eq!(err.fence_reason(), Some(FenceReason::PersistenceFailure));
+        let attempts = controls.attempts();
+
+        controls.recover();
+        let err = flusher
+            .flush(&batch_store_source(&batch_store), batch_store.len())
+            .await
+            .expect_err("a poisoned flusher must not append");
+        assert_eq!(err.fence_reason(), Some(FenceReason::PersistenceFailure));
+        assert_eq!(controls.attempts(), attempts, "no PUT after the poison");
+        assert_eq!(flusher.durable(), 0);
+        let tailer = WalTailer::new(store, base, "", shard_id);
+        assert!(
+            tailer
+                .read_entry(FIRST_WAL_ENTRY_POSITION)
+                .await
+                .unwrap()
+                .is_none(),
+            "the batch whose put failed reached the WAL"
         );
     }
 
