@@ -59,11 +59,21 @@ impl IndexTiming {
     }
 }
 
+/// `off` stops [`IndexTimer`] from reading the clock: the stage timings of
+/// index scans are then not recorded. Any other value, or none, records them.
+pub const STAGE_TIMINGS_ENV: &str = "LANCE_INDEX_STAGE_TIMINGS";
+
+/// [`STAGE_TIMINGS_ENV`], read once per process.
+static STAGE_TIMINGS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var(STAGE_TIMINGS_ENV).map_or(true, |value| value.trim() != "off")
+});
+
 /// Records one partition/batch stage, never one candidate or distance evaluation.
 pub struct IndexTimer<'a> {
     metrics: &'a dyn MetricsCollector,
     stage: IndexTiming,
-    start: Instant,
+    /// `None` when stage timings are off ([`STAGE_TIMINGS_ENV`]).
+    start: Option<Instant>,
 }
 
 impl<'a> IndexTimer<'a> {
@@ -72,14 +82,16 @@ impl<'a> IndexTimer<'a> {
         Self {
             metrics,
             stage,
-            start: Instant::now(),
+            start: STAGE_TIMINGS.then(Instant::now),
         }
     }
 }
 
 impl Drop for IndexTimer<'_> {
     fn drop(&mut self) {
-        self.metrics.record_timing(self.stage, self.start.elapsed());
+        if let Some(start) = self.start {
+            self.metrics.record_timing(self.stage, start.elapsed());
+        }
     }
 }
 
