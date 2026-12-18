@@ -86,9 +86,11 @@ lance_core::dispatch! {
         {
             &[x86::PRUNE_MASKS_AVX512, x86::PRUNE_MASKS_AVX2, PRUNE_MASKS_PORTABLE]
         }
-        // On aarch64 the plain 16-wide loop auto-vectorizes to NEON (part of
-        // the baseline), so no dedicated kernel is needed.
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[arm::PRUNE_MASKS_NEON, PRUNE_MASKS_PORTABLE]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[PRUNE_MASKS_PORTABLE]
         }
@@ -276,6 +278,94 @@ mod x86 {
                     _mm512_cmp_ps_mask::<_CMP_GE_OQ>(lower_bounds, _mm512_set1_ps(threshold))
                         & !pruned_upper_bound
                 }
+                None => 0,
+            };
+            (pruned_upper_bound, pruned_heap)
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod arm {
+    use super::{PRUNE_LANES, ScaledLowerBoundTerms, ScaledPruneMaskFn};
+    use std::arch::aarch64::*;
+
+    /// Bit `i` of a 4-lane group, for folding a compare into a mask.
+    const LANE_BITS: [u32; 4] = [1, 2, 4, 8];
+
+    /// Lower bounds of 4 lanes with the scalar operation order (no FMA).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    fn lower_bounds_neon(
+        dists: float32x4_t,
+        scale_factors: float32x4_t,
+        add_factors: float32x4_t,
+        error_factors: float32x4_t,
+        terms: &ScaledLowerBoundTerms,
+    ) -> float32x4_t {
+        let binary_distance = vaddq_f32(
+            vaddq_f32(
+                vmulq_f32(
+                    vsubq_f32(dists, vdupq_n_f32(terms.half_sum_q)),
+                    scale_factors,
+                ),
+                vmulq_f32(
+                    vdupq_n_f32(terms.add_factor_scale),
+                    vsubq_f32(add_factors, vdupq_n_f32(terms.add_factor_offset)),
+                ),
+            ),
+            vdupq_n_f32(terms.query_factor),
+        );
+        vsubq_f32(
+            binary_distance,
+            vmulq_f32(error_factors, vdupq_n_f32(terms.query_error)),
+        )
+    }
+
+    /// Bits of the lanes whose lower bound is `>= bound` (ordered: a NaN is never set).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn ge_mask_neon(lower_bounds: &[float32x4_t; 4], bound: f32) -> u16 {
+        // SAFETY: `LANE_BITS` holds four readable `u32`s.
+        let bits = unsafe { vld1q_u32(LANE_BITS.as_ptr()) };
+        let bound = vdupq_n_f32(bound);
+        let mut mask = 0u16;
+        for (group, lower_bound) in lower_bounds.iter().enumerate() {
+            let set = vandq_u32(vcgeq_f32(*lower_bound, bound), bits);
+            mask |= (vaddvq_u32(set) as u16) << (4 * group);
+        }
+        mask
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) PRUNE_MASKS_NEON: ScaledPruneMaskFn)]
+        fn prune_masks_neon(
+            dists: &[f32; PRUNE_LANES],
+            scale_factors: &[f32; PRUNE_LANES],
+            add_factors: &[f32; PRUNE_LANES],
+            error_factors: &[f32; PRUNE_LANES],
+            terms: &ScaledLowerBoundTerms,
+            upper_bound: f32,
+            heap_threshold: Option<f32>,
+        ) -> (u16, u16) {
+            let lower_bounds: [float32x4_t; 4] = std::array::from_fn(|group| {
+                let at = 4 * group;
+                // SAFETY: the array references hold 16 readable floats each, and `at + 4 <= 16`.
+                unsafe {
+                    lower_bounds_neon(
+                        vld1q_f32(dists.as_ptr().add(at)),
+                        vld1q_f32(scale_factors.as_ptr().add(at)),
+                        vld1q_f32(add_factors.as_ptr().add(at)),
+                        vld1q_f32(error_factors.as_ptr().add(at)),
+                        terms,
+                    )
+                }
+            });
+            let pruned_upper_bound = ge_mask_neon(&lower_bounds, upper_bound);
+            let pruned_heap = match heap_threshold {
+                Some(threshold) => ge_mask_neon(&lower_bounds, threshold) & !pruned_upper_bound,
                 None => 0,
             };
             (pruned_upper_bound, pruned_heap)
