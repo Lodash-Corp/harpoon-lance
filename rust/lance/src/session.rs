@@ -110,6 +110,11 @@ pub struct Session {
     /// See [`Self::with_datafusion_session`]. Held type-erased so that proving
     /// `Session: Send + Sync` does not walk DataFusion's plan types.
     datafusion_session: Option<Arc<dyn Any + Send + Sync>>,
+
+    /// IVF indexes rebuilt from a cached state, kept for the object store they
+    /// were opened over, so a query of the same dataset reuses the index
+    /// instead of rebuilding its readers, scratch and resident binding.
+    pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndices,
 }
 
 impl DeepSizeOf for Session {
@@ -429,6 +434,7 @@ impl Session {
             index_resident_columns: ResidentColumnsSetting::Auto,
             rabit_scan_factory: None,
             datafusion_session: None,
+            opened_vector_indices: crate::index::loading::OpenedVectorIndices::default(),
         }
     }
 

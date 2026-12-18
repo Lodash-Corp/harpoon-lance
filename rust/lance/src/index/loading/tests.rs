@@ -1314,3 +1314,71 @@ async fn portable_state_schema_change_does_not_promote_unqualified_state() {
         0
     );
 }
+
+/// LP18: a query of the same dataset reuses the IVF index rebuilt from its cached state, instead of
+/// rebuilding its readers, scratch pool and resident binding; a dataset over another object store
+/// rebuilds its own.
+#[tokio::test]
+async fn test_rebuilt_vector_index_is_reused_per_object_store() {
+    let test_dir = TempStrDir::default();
+    let test_uri = test_dir.as_str();
+    let (mut dataset, _vectors) = generate_test_dataset::<Float32Type>(test_uri, 0.0..1.0).await;
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("reused_idx".to_owned()),
+            &VectorIndexParams::with_ivf_pq_params(
+                DistanceType::L2,
+                IvfBuildParams::new(4),
+                PQBuildParams::default(),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+    let dataset = crate::DatasetBuilder::from_uri(test_uri)
+        .load()
+        .await
+        .unwrap();
+    let meta = dataset
+        .load_indices_by_name("reused_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let open = |dataset: Dataset| {
+        let uuid = meta.uuid;
+        async move {
+            dataset
+                .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+        }
+    };
+
+    // The first open builds the index and caches its state; the next rebuilds it from the state.
+    let built = open(dataset.clone()).await;
+    let rebuilt = open(dataset.clone()).await;
+    let reused = open(dataset.clone()).await;
+    assert!(!Arc::ptr_eq(&built, &rebuilt));
+    assert!(
+        Arc::ptr_eq(&rebuilt, &reused),
+        "a query of the same store rebuilt the index again"
+    );
+
+    let (other_store, _) = ObjectStore::from_uri_and_params(
+        dataset.session().store_registry(),
+        dataset.uri(),
+        &ObjectStoreParams::default(),
+    )
+    .await
+    .unwrap();
+    let other = dataset.with_object_store(other_store, None);
+    let elsewhere = open(other.clone()).await;
+    assert!(
+        !Arc::ptr_eq(&reused, &elsewhere),
+        "an index rebuilt over one object store was handed to another"
+    );
+    assert!(Arc::ptr_eq(&elsewhere, &open(other).await));
+}

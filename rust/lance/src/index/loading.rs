@@ -72,6 +72,64 @@ use crate::index::vector::{
 use crate::session::index_caches::{FragReuseIndexKey, write_index_identity};
 use crate::{Dataset, Error, Result};
 
+/// How many opened IVF indexes a session keeps ([`OpenedVectorIndices`]).
+const OPENED_VECTOR_INDICES: u64 = 256;
+
+/// IVF indexes rebuilt from a cached [`IvfStateEntryBox`], kept per index and
+/// object store. A rebuild opens the index and auxiliary readers, a scheduler,
+/// a query scratch pool and the resident binding again; a query of a dataset
+/// that has not changed its store reuses the index it rebuilt last.
+///
+/// The key is the index uuid and the address of the object store; the entry
+/// holds that store, so the address names it for as long as the entry lives.
+/// Only indexes opened without a row id translation are kept: a translation
+/// belongs to one snapshot of the fragment reuse history.
+#[derive(Clone)]
+pub(crate) struct OpenedVectorIndices(
+    Arc<
+        moka::sync::Cache<
+            (Uuid, usize),
+            (
+                Arc<lance_io::object_store::ObjectStore>,
+                Arc<dyn VectorIndex>,
+            ),
+        >,
+    >,
+);
+
+impl Default for OpenedVectorIndices {
+    fn default() -> Self {
+        Self(Arc::new(moka::sync::Cache::new(OPENED_VECTOR_INDICES)))
+    }
+}
+
+impl OpenedVectorIndices {
+    fn key(uuid: &Uuid, store: &Arc<lance_io::object_store::ObjectStore>) -> (Uuid, usize) {
+        (*uuid, Arc::as_ptr(store) as usize)
+    }
+
+    fn get(
+        &self,
+        uuid: &Uuid,
+        store: &Arc<lance_io::object_store::ObjectStore>,
+    ) -> Option<Arc<dyn VectorIndex>> {
+        self.0
+            .get(&Self::key(uuid, store))
+            .filter(|(held, _)| Arc::ptr_eq(held, store))
+            .map(|(_, index)| index)
+    }
+
+    fn insert(
+        &self,
+        uuid: &Uuid,
+        store: &Arc<lance_io::object_store::ObjectStore>,
+        index: Arc<dyn VectorIndex>,
+    ) {
+        self.0
+            .insert(Self::key(uuid, store), (store.clone(), index));
+    }
+}
+
 // Cache keys for different index types
 #[derive(Debug, Clone)]
 pub(crate) struct LegacyVectorIndexCacheKey<'a> {
@@ -1131,19 +1189,35 @@ impl Dataset {
         // Check sized cache first (v2+ indices with serializable state).
         let state_key =
             IvfIndexStateCacheKey::new(uuid, &object_store.store_prefix, index_file.as_ref());
+        // A rebuild without a translation is the same index for every query of
+        // this store: reuse the one rebuilt last.
+        let keep = staged.is_none()
+            && matches!(
+                remapping,
+                None | Some(frag_reuse::ResolvedRemapping::V1Identity)
+            );
+        if keep && let Some(index) = self.session.opened_vector_indices.get(uuid, &object_store) {
+            return Ok(index);
+        }
         if let Some(entry) = self.index_cache.get_with_key(&state_key).await {
             log::debug!("Found IvfIndexState in cache uuid: {}", uuid);
             let partition_cache = query_cache.for_index(uuid, frag_reuse_uuid.as_ref());
-            return entry
+            let index = entry
                 .0
                 .reconstruct(
-                    object_store,
+                    object_store.clone(),
                     self.table_state.metadata_cache.as_ref(),
                     partition_cache,
                     remapping,
                     open_context,
                 )
-                .await;
+                .await?;
+            if keep {
+                self.session
+                    .opened_vector_indices
+                    .insert(uuid, &object_store, index.clone());
+            }
+            return Ok(index);
         }
 
         // Fallback: in-memory cache for legacy indices.
