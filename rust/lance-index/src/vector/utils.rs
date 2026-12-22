@@ -65,9 +65,9 @@ static USE_HNSW_SPEEDUP_INDEXING: LazyLock<SimpleIndexStatus> = LazyLock::new(||
 /// | 20000 | 2494s / .964 | 2588s / .832 |
 /// | 40000 | 3730s / .970 | 3976s / .940 |
 ///
-/// The recall gap is the larger effect: the graph lookup runs at `ef = 15`, so
-/// some vectors land in a partition that is not their nearest and no `nprobes`
-/// setting recovers them. Flat assignment is exact.
+/// The recall gap is the larger effect: the graph lookup ran at `ef = 15`, so
+/// some vectors landed in a partition that is not their nearest and no `nprobes`
+/// setting recovers them (now [`ASSIGN_EF`]). Flat assignment is exact.
 ///
 /// The conditions below must stay in lockstep with the AMX gate in
 /// `compute_membership_and_dist`; without the GEMM the flat path is ~2.7x slower
@@ -100,17 +100,37 @@ enum SimpleStore {
     Binary(FlatBinStorage),
 }
 
+/// `ef_construction` of the graph over the centroids, and the `ef` it is searched at for each vector.
+///
+/// At Lance's 15 / 15 the graph is the weak part: on 100M DINO vectors (1024-d, f32 L2) 13.3% of the rows of a
+/// 24,415-list IVF and 17.7% of a 131,062-list one were stored outside their nearest list, a recall no
+/// `nprobes` gives back. Share of 2,000 sampled rows given their exact nearest centroid, one thread:
+///
+/// | `ef_construction` / `ef` | 24,415 centroids | µs a row | 131,062 centroids | µs a row |
+/// |---|---|---|---|---|
+/// | 15 / 15 (Lance) | .8855 | 42 | .8195 | 54 |
+/// | 15 / 240 | .9390 | 342 | .9385 | 381 |
+/// | 100 / 60 | .9975 | 130 | .9960 | 150 |
+/// | 200 / 120 | .9995 | 246 | .9990 | 249 |
+///
+/// A 131,062-list index built at 200 / 120 held .9985 of the rows in their nearest list (against .8235) and
+/// gained 1.0-1.3 points of recall@10 at equal `nprobes`. The exact flat path costs ~2.7x the graph without the
+/// AMX GEMM (see [`prefers_flat_amx_assignment`]), far more at 131,062 lists.
+const ASSIGN_EF_CONSTRUCTION: usize = 200;
+const ASSIGN_EF: usize = 120;
+
 impl SimpleIndex {
     fn try_new(store: SimpleStore) -> Result<Self> {
+        Self::try_new_with(store, ASSIGN_EF_CONSTRUCTION)
+    }
+
+    fn try_new_with(store: SimpleStore, ef_construction: usize) -> Result<Self> {
+        let params = HnswBuildParams::default()
+            .ef_construction(ef_construction)
+            .num_edges(12);
         let hnsw = match &store {
-            SimpleStore::Float(store) => HNSW::index_vectors(
-                store,
-                HnswBuildParams::default().ef_construction(15).num_edges(12),
-            )?,
-            SimpleStore::Binary(store) => HNSW::index_vectors(
-                store,
-                HnswBuildParams::default().ef_construction(15).num_edges(12),
-            )?,
+            SimpleStore::Float(store) => HNSW::index_vectors(store, params)?,
+            SimpleStore::Binary(store) => HNSW::index_vectors(store, params)?,
         };
         Ok(Self { store, index: hnsw })
     }
@@ -160,8 +180,12 @@ impl SimpleIndex {
     }
 
     pub(crate) fn search(&self, query: ArrayRef) -> Result<(u32, f32)> {
+        self.search_ef(query, ASSIGN_EF)
+    }
+
+    fn search_ef(&self, query: ArrayRef, ef: usize) -> Result<(u32, f32)> {
         let params = HnswQueryParams {
-            ef: 15,
+            ef,
             lower_bound: None,
             upper_bound: None,
             dist_q_c: 0.0,
@@ -405,6 +429,77 @@ mod tests {
         let fsl = FixedSizeListArray::try_new_from_values(u8_centroids, dim as i32).unwrap();
         let store = SimpleStore::Binary(FlatBinStorage::new(fsl, DistanceType::Hamming));
         SimpleIndex::try_new(store).unwrap()
+    }
+
+    /// Share of rows the graph assigns to their exact nearest centroid, by `ef_construction` and `ef`, on real data
+    /// (the table of [`ASSIGN_EF_CONSTRUCTION`]): ASSIGN_EXP_CENTROIDS = n x ASSIGN_EXP_DIM f32 (little-endian),
+    /// ASSIGN_EXP_ROWS = a .bvecs (i32 dim, u8 values). An experiment, not a check:
+    /// `cargo test --release -p lance-index --lib assign_ef_recall -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads ASSIGN_EXP_* files"]
+    fn assign_ef_recall() {
+        use rayon::prelude::*;
+        let var = |n: &str| std::env::var(n).unwrap();
+        let dim: usize = var("ASSIGN_EXP_DIM").parse().unwrap();
+        let raw = std::fs::read(var("ASSIGN_EXP_CENTROIDS")).unwrap();
+        let cents: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let rows_raw = std::fs::read(var("ASSIGN_EXP_ROWS")).unwrap();
+        let rows: Vec<Vec<f32>> = rows_raw
+            .chunks_exact(dim + 4)
+            .map(|r| r[4..].iter().map(|&v| f32::from(v)).collect())
+            .collect();
+        let k = cents.len() / dim;
+        let exact: Vec<u32> = rows
+            .par_iter()
+            .map(|r| {
+                let mut best = (f32::INFINITY, 0u32);
+                for (i, c) in cents.chunks_exact(dim).enumerate() {
+                    let d = lance_linalg::distance::l2::l2(r, c);
+                    if d < best.0 {
+                        best = (d, i as u32);
+                    }
+                }
+                best.1
+            })
+            .collect();
+        println!("centroids {k} x {dim}, rows {}", rows.len());
+        let list = |n: &str, d: &str| -> Vec<usize> {
+            std::env::var(n)
+                .unwrap_or_else(|_| d.to_owned())
+                .split(',')
+                .map(|v| v.trim().parse().unwrap())
+                .collect()
+        };
+        let efs = list("ASSIGN_EXP_EF", "15,30,60,120,240");
+        for ef_c in list("ASSIGN_EXP_EFC", "15,40,100,200") {
+            let t = std::time::Instant::now();
+            let fsl =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(cents.clone()), dim as i32)
+                    .unwrap();
+            let store = SimpleStore::Float(FlatFloatStorage::new(fsl, DistanceType::L2));
+            let index = SimpleIndex::try_new_with(store, ef_c).unwrap();
+            let built = t.elapsed().as_secs_f64();
+            for &ef in &efs {
+                let t = std::time::Instant::now();
+                let hit = rows
+                    .iter()
+                    .zip(&exact)
+                    .filter(|(r, e)| {
+                        let q: ArrayRef = Arc::new(Float32Array::from((*r).clone()));
+                        index.search_ef(q, ef).unwrap().0 == **e
+                    })
+                    .count();
+                let us = t.elapsed().as_secs_f64() * 1e6 / rows.len() as f64;
+                println!(
+                    "ef_construction {ef_c:>3} (graph {built:.1} s)  ef {ef:>3}: nearest {hit}/{} = {:.4}  {us:.0} us a row, one thread",
+                    rows.len(),
+                    hit as f64 / rows.len() as f64
+                );
+            }
+        }
     }
 
     #[rstest]
